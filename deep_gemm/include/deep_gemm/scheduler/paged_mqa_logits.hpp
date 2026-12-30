@@ -39,7 +39,8 @@ struct PagedMQALogitsScheduler {
     __gm__ uint32_t* indices;
     __gm__ uint32_t* block_table;
     uint32_t block_table_row_stride;
-    uint64_t kv_page_stride_bytes;
+    uint64_t kv_page_stride_bytes, sf_page_stride_bytes;
+    bool request_table;
     uint32_t q_token_idx;
     uint32_t kv_token_idx;
     uint32_t end_q_token_idx;
@@ -51,14 +52,16 @@ struct PagedMQALogitsScheduler {
         uint32_t core_id, uint32_t num_q_tokens,
         __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
         __gm__ uint32_t* metadata, __gm__ uint32_t* block_table,
-        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes
+        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes,
+        uint64_t sf_page_stride_bytes, bool request_table
     ):
         num_q_tokens(num_q_tokens),
         context_lens(context_lens),
         indices(indices),
         block_table(block_table),
         block_table_row_stride(block_table_row_stride),
-        kv_page_stride_bytes(kv_page_stride_bytes) {
+        kv_page_stride_bytes(kv_page_stride_bytes),
+        sf_page_stride_bytes(sf_page_stride_bytes), request_table(request_table) {
         const uint32_t metadata_idx = core_id * 2;
         // Metadata KV offsets are in tokens, aligned to SPLIT_KV.
         q_token_idx = metadata[metadata_idx];
@@ -123,9 +126,12 @@ struct PagedMQALogitsScheduler {
         const uint32_t offset = get_kv_token_offset(kv_token_base, split_idx);
         return offset < request.context_len ? min(SPLIT_KV, request.context_len - offset) : 0;
     }
+    __aicore__ uint32_t table_row() const {
+        return request_table ? indices[request.q_token_start] : request.q_token_start;
+    }
     __aicore__ uint32_t get_physical_page(uint32_t kv_token_base, uint32_t split_idx, uint32_t compact_page) const {
         const uint32_t logical_page_idx = get_kv_token_offset(kv_token_base, split_idx) / kPageSize + compact_page;
-        return block_table[static_cast<uint64_t>(request.q_token_start) * block_table_row_stride +
+        return block_table[static_cast<uint64_t>(table_row()) * block_table_row_stride +
                            logical_page_idx];
     }
     // Adjacent logical pages start at the smaller physical page; AIV restores reversed pairs.

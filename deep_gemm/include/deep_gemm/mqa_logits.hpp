@@ -499,7 +499,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 const uint32_t num_pages = ceil_div(
                     sf_scheduler.get_num_kv_block_tokens(sf_kv_token_base, kv_split_idx), kPageSize);
                 const auto pages = sf_scheduler.block_table +
-                    static_cast<uint64_t>(sf_scheduler.request.q_token_start) * sf_scheduler.block_table_row_stride +
+                    static_cast<uint64_t>(sf_scheduler.table_row()) * sf_scheduler.block_table_row_stride +
                     sf_scheduler.get_kv_token_offset(sf_kv_token_base, kv_split_idx) / kPageSize;
                 const uintptr_t page_line = reinterpret_cast<uintptr_t>(pages) & ~uintptr_t{63};
                 asc_datacache_preload(reinterpret_cast<__gm__ uint64_t*>(page_line), 0);
@@ -516,10 +516,10 @@ __aicore__ inline void mqa_logits_core_impl(
                     const uint32_t num_batch = sf_scheduler.get_physical_page_batch(
                         sf_kv_token_base, kv_split_idx, compact_page, num_pages, first_page, page_gap);
                     const auto sf_page_src = reinterpret_cast<__gm__ int16_t*>(
-                        reinterpret_cast<uintptr_t>(sf_kv) + sf_scheduler.get_kv_page_offset_bytes(first_page));
+                        reinterpret_cast<uintptr_t>(sf_kv) + first_page * sf_scheduler.sf_page_stride_bytes);
                     copy_gm_to_ub(ub_sf_kv[sf_stage_idx].ptr() + compact_page * kPageSize * kSFPairs,
                                   sf_page_src, num_batch, kPageSize * kSFPairs,
-                                  page_gap * sf_scheduler.kv_page_stride_bytes, sf_load_hint);
+                                  page_gap * sf_scheduler.sf_page_stride_bytes, sf_load_hint);
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, event_t(kSFLoadEventIdx + sf_stage_idx));
             }
@@ -807,6 +807,7 @@ template <
 __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     uint32_t num_q_tokens,
     uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes,
+    uint64_t sf_page_stride_bytes, __gm__ int16_t* sf_kv, uint32_t request_table,
     gm_ptr<uint8_t, Major::K> q, __gm__ int16_t* sf_q,
     gm_ptr<uint8_t, Major::K> fused_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
@@ -820,13 +821,12 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     asc_init();
 
     const auto kv = fused_kv;
-    const auto sf_kv = (fused_kv + kPageSize * fused_kv.stride_outer).template ptr<int16_t>();
 
     constexpr uint32_t kNumQTokensPerBlock = 8 * (kMadM <= 64 ? kMadM : 64) / kNumHeads;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
         auto scheduler = PagedMQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV, kPageSize, kNumHeads>(
             core_id, num_q_tokens, context_lens, indices, metadata, block_table,
-            block_table_row_stride, kv_page_stride_bytes);
+            block_table_row_stride, kv_page_stride_bytes, sf_page_stride_bytes, request_table);
         return scheduler;
     };
     mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,

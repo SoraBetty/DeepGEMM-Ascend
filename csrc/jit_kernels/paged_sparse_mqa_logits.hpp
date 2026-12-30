@@ -44,7 +44,7 @@ struct PagedSparseMQALayout {
 
 static void launch_paged_sparse_mqa_metadata(
     const PagedSparseMQALayout& layout, void* sparse_kv_block_indices, void* context_lens, void* indices, void* block_table,
-    uint8_t* metadata, void* q_block_stats, void* range_costs, uint32_t block_table_stride
+    uint8_t* metadata, void* q_block_stats, void* range_costs, uint32_t block_table_stride, bool request_table
 ) {
     using namespace layout::paged_sparse_mqa_logits;
     // Prepare and pack one balanced range per AI core in a single launch.
@@ -64,32 +64,32 @@ static void __instantiate() {{
     const auto prepare = jit->compile("paged_sparse_mqa_prepare", prepare_code);
     jit->launch(prepare, {.num_blocks = num_ranges}, sparse_kv_block_indices, context_lens, indices, block_table,
                 metadata + layout.physical_blocks_offset, metadata, q_block_stats, range_costs,
-                static_cast<uint64_t>(layout.num_q_tokens), static_cast<uint64_t>(block_table_stride),
+                static_cast<uint64_t>(layout.num_q_tokens), static_cast<uint64_t>(block_table_stride), static_cast<uint32_t>(request_table),
                 metadata + layout.kv_splits_offset);
 }
 
 static void launch_paged_sparse_mqa_logits(
     const PagedSparseMQALayout& layout, bool is_first, uint32_t num_heads,
-    uint32_t weights_stride, uint32_t logits_stride, uint64_t page_stride,
-    void* q, void* sf_q, void* raw_kv, void* weights, void* logits, uint8_t* metadata
+    uint32_t weights_stride, uint32_t logits_stride, uint64_t page_stride, uint64_t sf_stride,
+    void* q, void* sf_q, void* raw_kv, void* raw_sf, void* weights, void* logits, uint8_t* metadata
 ) {
     using namespace layout::paged_sparse_mqa_logits;
     const auto code = std::format(R"(
 #include <deep_gemm/paged_sparse_mqa_logits.hpp>
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::paged_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::paged_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}, {}>);
 }}
 )",
         is_first ? "true" : "false", layout.is_fp4 ? "true" : "false", num_heads, layout.sparse_block_kv,
         is_first ? page_stride : kCompactPageTokens * ((layout.is_fp4 ? 64 : 128) + kSparseSFBytes),
-        is_first ? layout.page_kv : kCompactPageTokens);
+        is_first ? layout.page_kv : kCompactPageTokens, is_first ? sf_stride : 0);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("paged_sparse_mqa_logits", code);
         return;
     }
     const auto kernel = jit->compile("paged_sparse_mqa_logits", code);
     jit->launch(kernel, {.num_blocks = layout.num_ai_cores, .num_ubuf_bytes = kSparseUBBytes},
-                weights_stride, logits_stride, q, sf_q, raw_kv, metadata + layout.compact_offset, weights, logits,
+                weights_stride, logits_stride, q, sf_q, raw_kv, raw_sf, metadata + layout.compact_offset, weights, logits,
                 metadata + layout.physical_blocks_offset, metadata, metadata + layout.kv_splits_offset);
 }
 

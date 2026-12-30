@@ -82,10 +82,35 @@ static torch::Tensor get_sparse_mqa_logits_metadata(
 // Only the context-derived prefix is used; its logical block IDs must be strictly increasing and in range.
 // Queries of a request must be consecutive and agree on the page mapping; referenced pages must exist.
 // These device-data contracts are caller-owned and are not checked at runtime. Padding may repeat.
+// Split K and Scale have independent page pitches, with packed rows inside each page.
+struct PageScales {
+    void* base;
+    uint64_t stride;
+};
+
+static PageScales page_scales(const torch::Tensor& keys, const std::optional<torch::Tensor>& scales,
+                              uint32_t data_bytes, uint32_t sf_bytes) {
+    const auto page = keys.size(1);
+    const auto width = data_bytes + (scales ? 0 : sf_bytes);
+    DJ_HOST_ASSERT(keys.scalar_type() == torch::kByte && keys.size(0) > 0 && keys.size(2) == 1 &&
+                   keys.size(3) == width && keys.stride(3) == 1 && keys.stride(1) == width &&
+                   keys.stride(0) >= page * width && keys.stride(0) % sf_bytes == 0);
+    if (!scales) {
+        auto* ptr = runtime->get_dry_run() ? nullptr : keys.data_ptr<uint8_t>() + page * data_bytes;
+        return {ptr, static_cast<uint64_t>(keys.stride(0))};
+    }
+    const auto& sf = *scales;
+    DJ_HOST_ASSERT(sf.device() == keys.device() && sf.scalar_type() == torch::kByte && sf.dim() == 4 &&
+                   sf.size(0) == keys.size(0) && sf.size(1) == page && sf.size(2) == 1 &&
+                   sf.size(3) == sf_bytes && sf.stride(3) == 1 && sf.stride(1) == sf_bytes &&
+                   sf.stride(0) >= page * sf_bytes && sf.stride(0) % sf_bytes == 0);
+    return {sf.data_ptr(), static_cast<uint64_t>(sf.stride(0))};
+}
+
 static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     const torch::Tensor& context_lens, const torch::Tensor& block_table, const torch::Tensor& indices,
     uint32_t page_kv, const torch::Tensor& sparse_kv_block_indices,
-    at::ScalarType qk_dtype, uint32_t sparse_block_kv) {
+    at::ScalarType qk_dtype, uint32_t sparse_block_kv, bool request_table) {
     using namespace layout::paged_sparse_mqa_logits;
     validate_sparse_indices(sparse_kv_block_indices, qk_dtype, sparse_block_kv);
     const auto [num_q_tokens, num_max_sparse_blocks] = get_shape<2>(sparse_kv_block_indices);
@@ -97,7 +122,8 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
                    context_lens.scalar_type() == torch::kInt and context_lens.is_contiguous());
     DJ_HOST_ASSERT(indices.dim() == 1 and indices.numel() == num_q_tokens and
                    indices.scalar_type() == torch::kInt and indices.is_contiguous());
-    DJ_HOST_ASSERT(block_table.dim() == 2 and block_table.size(0) == num_q_tokens and block_table.size(1) > 0);
+    DJ_HOST_ASSERT(block_table.dim() == 2 and (request_table ? block_table.size(0) > 0 : block_table.size(0) == num_q_tokens)
+                   and block_table.size(1) > 0);
     DJ_HOST_ASSERT(block_table.scalar_type() == torch::kInt and block_table.stride(1) == 1);
     DJ_HOST_ASSERT(block_table.stride(0) <= std::numeric_limits<uint32_t>::max());
     DJ_HOST_ASSERT(context_lens.device() == sparse_kv_block_indices.device() and
@@ -111,7 +137,7 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     // Scratch is allocated and consumed on the current stream; only metadata survives prepare.
     launch_paged_sparse_mqa_metadata(layout, sparse_kv_block_indices.data_ptr(), context_lens.data_ptr(),
         indices.data_ptr(), block_table.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(), scratch.data_ptr(),
-        runtime->get_dry_run() ? nullptr : scratch.data_ptr<uint8_t>() + range_costs_offset, block_table.stride(0));
+        runtime->get_dry_run() ? nullptr : scratch.data_ptr<uint8_t>() + range_costs_offset, block_table.stride(0), request_table);
     return metadata;
 }
 
@@ -121,7 +147,8 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
 static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const torch::Tensor& raw_kv, const torch::Tensor& weights,
-    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv,
+    const std::optional<torch::Tensor>& kv_scales) {
     using namespace layout::paged_sparse_mqa_logits;
     const auto& q_data = q.first;
     DJ_HOST_ASSERT(q_data.dim() == 4 and q_data.size(1) == 1);
@@ -130,25 +157,18 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
     DJ_HOST_ASSERT(num_q_tokens > 0);
     const bool is_fp4 = q_data.scalar_type() == kPackedFP4;
     const uint32_t qk_data_bytes = is_fp4 ? kHeadDim / 2 : kHeadDim;
-    const uint32_t token_bytes = qk_data_bytes + kSparseSFBytes;
     DJ_HOST_ASSERT(num_heads > 0 and num_heads <= kNumMaxHeads and num_heads % 4 == 0);
     DJ_HOST_ASSERT(sparse_block_kv == 8 or sparse_block_kv == 16);
 
     check_sparse_mqa_q_and_weights(q_data, q.second, weights, num_q_tokens, num_heads);
     const auto& sf_q = q.second.value();
 
-    // MQA pages store [page DATA | page SF], matching use_ascend_kv_layout=False.
-    // The 4D shape describes page capacity, not interleaved token strides.
     DJ_HOST_ASSERT(raw_kv.device() == q_data.device() and raw_kv.dim() == 4 and
                    raw_kv.scalar_type() == torch::kByte);
     const uint32_t page_kv = raw_kv.size(1);
     DJ_HOST_ASSERT(page_kv == 64 or page_kv == 128);
     DJ_HOST_ASSERT(num_max_sparse_blocks % (page_kv / sparse_block_kv) == 0);
-    DJ_HOST_ASSERT(raw_kv.size(0) > 0 and raw_kv.size(2) == 1 and
-                   raw_kv.size(3) == token_bytes);
-    DJ_HOST_ASSERT(raw_kv.stride(3) == 1 and raw_kv.stride(1) == token_bytes and
-                   raw_kv.stride(0) >= static_cast<int64_t>(page_kv) * token_bytes and
-                   raw_kv.stride(0) % kSparseSFBytes == 0);
+    const auto sf = page_scales(raw_kv, kv_scales, qk_data_bytes, kSparseSFBytes);
     DJ_HOST_ASSERT(raw_kv.size(0) <= std::numeric_limits<uint32_t>::max() / page_kv);
 
     const PagedSparseMQALayout layout(
@@ -165,7 +185,7 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
     // FIRST/REUSE is host-owned; the storage itself carries no device-visible phase.
     const auto launch = [&](bool first) {
         launch_paged_sparse_mqa_logits(layout, first, num_heads, weights.stride(0), logits_stride,
-            raw_kv.stride(0), q_data.data_ptr(), sf_q.data_ptr(), raw_kv.data_ptr(), weights.data_ptr(),
+            raw_kv.stride(0), sf.stride, q_data.data_ptr(), sf_q.data_ptr(), raw_kv.data_ptr(), sf.base, weights.data_ptr(),
             logits.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>());
     };
     launch(is_first);
@@ -336,7 +356,8 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
     const torch::Tensor& schedule_meta,
     uint32_t max_context_len,
     const torch::Tensor& indices,
-    bool use_ascend_kv_layout
+    bool use_ascend_kv_layout, const std::optional<torch::Tensor>& kv_scales, bool request_table,
+    uint32_t min_output_width
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -359,12 +380,11 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
     DJ_HOST_ASSERT(page_size == 64 or page_size == 128, "Ascend paged MQA logits supports page_size=64/128");
     const uint32_t sf_pairs = head_dim / 64u;
     const uint32_t sf_bytes = sf_pairs * sizeof(int16_t);
-    // NOTES: Shape is [num_pages, page_size, 1, head_dim_storage + sf_bytes].
-    // Each physical page is [KV data | SF]; only stride(0) spans pages.
-    DJ_HOST_ASSERT(fused_kv_cache.size(2) == 1 and fused_kv_cache.size(3) == head_dim_storage + sf_bytes and
-                   fused_kv_cache.scalar_type() == torch::kByte);
-    DJ_HOST_ASSERT(fused_kv_cache.stride(1) == head_dim_storage + sf_bytes and fused_kv_cache.stride(3) == 1 and
-                   fused_kv_cache.stride(0) % sf_bytes == 0);
+    DJ_HOST_ASSERT(!kv_scales || !use_ascend_kv_layout);
+    DJ_HOST_ASSERT(fused_kv_cache.device() == q_data.device() && block_table.device() == q_data.device() &&
+                   indices.device() == q_data.device() && context_lens.device() == q_data.device() &&
+                   weights.device() == q_data.device() && schedule_meta.device() == q_data.device());
+    const auto sf = page_scales(fused_kv_cache, kv_scales, head_dim_storage, sf_bytes);
     const PagedMQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -382,7 +402,10 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
                    indices.scalar_type() == torch::kInt and indices.is_contiguous());
     DJ_HOST_ASSERT(weights.size(0) == num_q_tokens and weights.size(1) == num_heads and weights.stride(1) == 1);
     DJ_HOST_ASSERT(context_lens.size(0) == num_q_tokens and context_lens.size(1) == 1);
-    DJ_HOST_ASSERT(block_table.size(0) == num_q_tokens);
+    DJ_HOST_ASSERT(request_table ? block_table.size(0) > 0 : block_table.size(0) == num_q_tokens);
+    DJ_HOST_ASSERT(block_table.stride(0) <= std::numeric_limits<uint32_t>::max());
+    if (request_table)
+        DJ_HOST_ASSERT(max_context_len <= block_table.size(1) * page_size);
 
     auto sf_q_view = sf_q.value();
     if (sf_q_view.dim() == 4)
@@ -396,12 +419,17 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
 
     const uint32_t num_cores = runtime->get_num_sms();
     DJ_HOST_ASSERT(schedule_meta.size(0) == static_cast<int64_t>(num_cores) + 1 and schedule_meta.size(1) == 2);
-    const uint32_t logits_stride = get_logits_stride(max_context_len);
-    auto logits = torch::empty_strided({num_q_tokens, max_context_len}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
+    // Reserve enough columns for DeepSelect even on short tables. Only
+    // context_lens entries are valid per row, including for block reduction.
+    const auto width = std::max(max_context_len, min_output_width);
+    DJ_HOST_ASSERT(width <= std::numeric_limits<uint32_t>::max() - 255);
+    const uint32_t logits_stride = get_logits_stride(width);
+    auto logits = torch::empty_strided({num_q_tokens, width}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
-                                       static_cast<uint64_t>(fused_kv_cache.stride(0)), q_data.data_ptr(),
+                                       static_cast<uint64_t>(fused_kv_cache.stride(0)), sf.stride, sf.base, request_table,
+                                       q_data.data_ptr(),
                                        sf_q_view.data_ptr(), fused_kv_cache.data_ptr(), weights.data_ptr(),
                                        logits.data_ptr(), context_lens.data_ptr(), block_table.data_ptr(),
                                        indices.data_ptr(), schedule_meta.data_ptr());
@@ -429,10 +457,11 @@ and active core count used to prepare it.
     // Internal paged bindings: deep_gemm Python wrappers own configuration and FIRST/REUSE state.
     m.def("_get_paged_sparse_mqa_logits_metadata", get_paged_sparse_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("block_table"), py::arg("indices"), py::arg("page_kv"),
-          py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"));
+          py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"),
+          py::arg("request_table") = false);
     m.def("_fp8_fp4_paged_sparse_mqa_logits", fp8_fp4_paged_sparse_mqa_logits,
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("metadata"), py::arg("is_first"),
-          py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"));
+          py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"), py::arg("kv_scales") = std::nullopt);
     m.def("fp8_fp4_sparse_mqa_logits", fp8_fp4_sparse_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"), py::arg("num_max_sparse_blocks"),
           py::arg("sparse_block_kv"));
@@ -446,7 +475,8 @@ and active core count used to prepare it.
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("indices"),
-          py::arg("use_ascend_kv_layout") = false);
+          py::arg("use_ascend_kv_layout") = false, py::arg("kv_scales") = std::nullopt,
+          py::arg("request_table") = false, py::arg("min_output_width") = 0);
 }
 
 } // namespace deep_gemm::attention_api

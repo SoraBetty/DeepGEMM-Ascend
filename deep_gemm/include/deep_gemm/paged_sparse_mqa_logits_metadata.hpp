@@ -409,7 +409,8 @@ __aicore__ inline uint32_t align_q_block_begin(__gm__ uint32_t* request_indices,
 template <uint32_t kCapacity, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_t kSplitKV, uint32_t kNumAICores>
 __aicore__ inline void build_aiv_interval(
     __ubuf__ uint32_t* ub_workspace, __ubuf__ LocalHeader* ub_header, __gm__ QBlockStats* q_block_stats, __gm__ uint64_t* range_costs,
-    __gm__ uint32_t* request_indices, __gm__ int32_t* sparse_indices, __gm__ int32_t* block_table, uint64_t block_table_stride, __gm__ uint32_t* physical_kv_token_starts,
+    __gm__ uint32_t* request_indices, __gm__ int32_t* sparse_indices, __gm__ int32_t* block_table, uint64_t block_table_stride,
+    uint32_t request_table, __gm__ uint32_t* physical_kv_token_starts,
     __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits, uint32_t num_q_tokens, uint32_t aiv_idx
 ) {
     const uint32_t core_idx = aiv_idx / 2, aiv_idx_in_core = aiv_idx % 2;
@@ -483,9 +484,10 @@ __aicore__ inline void build_aiv_interval(
                           sparse_indices + static_cast<uint64_t>(query_idx) * kCapacity, num_q_block_queries, num_blocks * 4, kCapacity * 4, kRowCapacity * 4);
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
             asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+            const auto table_row = request_table ? request_indices[query_idx] : query_idx;
             const auto build_q_block = [&]<bool kFullQBlock, uint32_t kNumQBlockQueries>() __aicore__ {
                 asc_vf_call<build_q_block_interval<kCapacity, kSparseBlockKV, kPageKV, kSplitKV, kNumAICores, kFullQBlock, kNumQBlockQueries>>(
-                    cce::dim3(256), ub_q_block_workspace, ub_merge_records, ub_header, packed_block_counts, cost, block_table + static_cast<uint64_t>(query_idx) * block_table_stride,
+                    cce::dim3(256), ub_q_block_workspace, ub_merge_records, ub_header, packed_block_counts, cost, block_table + static_cast<uint64_t>(table_row) * block_table_stride,
                     physical_kv_token_starts, mapping, kv_splits, query_idx, core_idx,
                     cost_begin > cost_prefix ? cost_begin - cost_prefix : 0, min(static_cast<uint64_t>(cost), cost_end - cost_prefix));
             };
@@ -523,7 +525,8 @@ template <uint32_t kNumMaxSparseBlocks, uint32_t kSparseBlockKV, uint32_t kPageK
 __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     __gm__ int32_t* sparse_kv_block_indices, __gm__ uint32_t* context_lens, __gm__ uint32_t* indices, __gm__ int32_t* block_table,
     __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ QBlockStats* q_block_stats,
-    __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, __gm__ uint32_t* dst_kv_splits
+    __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, uint32_t request_table,
+    __gm__ uint32_t* dst_kv_splits
 ) {
     asc_init();
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
@@ -542,7 +545,7 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     asc_sync_inter_arrive(PIPE_V, 0);
     asc_sync_inter_wait(PIPE_S, 0);
     build_aiv_interval<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs / 2>(
-        ub_workspace, ub_header, q_block_stats, range_costs, indices, sparse_kv_block_indices, block_table, block_table_stride, physical_kv_token_starts,
+        ub_workspace, ub_header, q_block_stats, range_costs, indices, sparse_kv_block_indices, block_table, block_table_stride, request_table, physical_kv_token_starts,
         mapping, dst_kv_splits, static_cast<uint32_t>(num_q_tokens), aiv_idx);
 }
 

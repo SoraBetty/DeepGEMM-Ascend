@@ -89,8 +89,25 @@ from ._C import (
 # Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
 # bindings are internal and bypass this state management.
 # The tensor owns mapping, KV split plan, physical blocks and compact KV; prepare scratch is temporary.
+def get_recipe_mqa_inputs(positions, cu, cache1, cache2, slots, capacity1, capacity2):
+    # Shared by dense and sparse layers. Input lengths are already compressed.
+    from .tilelang_ops.recipe_mqa import query_metadata_tl
+    for tensor in (positions, cu, cache1, cache2, slots):
+        if tensor.device != positions.device or tensor.ndim != 1 or not tensor.is_contiguous():
+            raise ValueError("Expected contiguous vectors on the same device")
+    if cu.numel() < 2 or min(cache1.numel(), cache2.numel()) < cu.numel() - 1:
+        raise ValueError("Missing per-request KV lengths")
+    if slots.numel() != positions.numel() or not all(t.dtype == torch.int32 for t in (cu, cache1, cache2)):
+        raise ValueError("Expected int32 lengths and one slot per query")
+    types = {torch.int32: "int32", torch.int64: "int64"}
+    outputs = tuple(torch.empty_like(positions, dtype=torch.int32) for _ in range(4))
+    query_metadata_tl(types[positions.dtype], types[slots.dtype], capacity1, capacity2)(
+        positions, cu, cache1[:cu.numel()-1], cache2[:cu.numel()-1], slots, *outputs)
+    return outputs
+
+
 def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, page_kv,
-                                         sparse_kv_block_indices, qk_dtype, sparse_block_kv):
+                                         sparse_kv_block_indices, qk_dtype, sparse_block_kv, *, request_table=False):
     """Prepare FIRST/REUSE state for MQA pages stored as [page DATA | page SF].
 
     Use the public deep_gemm entry points for both prepare and logits so that
@@ -101,6 +118,8 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
     logical block IDs must be unique, strictly increasing and satisfy 0 <= i * B < C.
     The remaining entries are unused padding and may repeat.
 
+    With request_table=True, indices are zero-based row IDs in the request-level block
+    table. Otherwise one table row is required per query.
     Queries with the same request ID in indices must be consecutive. Their block-table
     rows must agree on referenced logical pages. Every referenced logical page must
     fit within its block-table row, and its physical page ID must index the KV cache
@@ -110,7 +129,7 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
     performed. Violations can produce incorrect results or out-of-bounds accesses.
     """
     metadata = _C._get_paged_sparse_mqa_logits_metadata(
-        context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv)
+        context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv, request_table)
     config = (sparse_kv_block_indices.shape[0], sparse_kv_block_indices.shape[1],
               sparse_block_kv, page_kv, get_num_sms(), qk_dtype)
     metadata._paged_sparse_mqa_state = (config, True)
@@ -118,8 +137,10 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
 
 
 def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
-                                    num_max_sparse_blocks, sparse_block_kv):
+                                    num_max_sparse_blocks, sparse_block_kv, *, kv_scales=None):
     """Compute logits using the selected KV snapshot stored in metadata.
+
+    Supply kv_scales for separate token-major K and scale pages. Omit it for fused pages.
 
     The first call caches KV; later calls reuse that snapshot with the current Q and
     weights. Regenerate metadata after changing KV contents, even if indices are unchanged.
@@ -134,7 +155,7 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
         raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
     dry_run = _C.get_dry_run()
     logits = _C._fp8_fp4_paged_sparse_mqa_logits(
-        q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv)
+        q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv, kv_scales)
     if is_first and not dry_run:
         metadata._paged_sparse_mqa_state = (config, False)
     return logits

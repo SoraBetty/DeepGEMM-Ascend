@@ -239,8 +239,8 @@ __simd_callee__ inline void norm_quant_row(
 
     vector_uint16_t scale_exponent = quant_abs_max;
     vector_bfloat16_t inverse_scale_table;
-    if constexpr (kInputOnly) {
-        // CANN dynamic MX uses the BF16 biased exponent minus 8, saturated at zero.
+    if constexpr (not kBF16CacheScale) {
+        // X and normalized QR feed MXFP8 linears. Use the BF16 biased exponent minus 8, clamped at zero.
         // Reserve 255 for a group containing an infinity or NaN.
         vector_bool nonfinite;
         vector_uint16_t special;
@@ -252,7 +252,8 @@ __simd_callee__ inline void norm_quant_row(
         asc_duplicate_scalar(special, uint16_t(255), mask_b16);
         asc_select(scale_exponent, special, scale_exponent, nonfinite);
     } else {
-        // Preserve the existing Q-A and KV quantization policy.
+        // Window KV follows kv_compress_epilog_v2(round_scale=true). For finite BF16
+        // maxima this rounds max(amax, 1e-4) / 448 up to a power of two (minimum 2^-22).
         math::get_ue8m0_sf_exp<float8_e4m3_t>(scale_exponent);
         math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
     }
@@ -307,7 +308,7 @@ __simd_callee__ inline void norm_quant_row(
         asc_bfloat162float_v2(y[2], scaled_even, mask_b16);
         asc_bfloat162float_v2(y[3], scaled_odd, mask_b16);
 
-        if constexpr (kInputOnly) {
+        if constexpr (not kBF16CacheScale) {
             // The floor-based MX exponent permits magnitudes up to 512 before E4M3 saturation.
             #pragma unroll
             for (uint32_t lane = 0; lane < 4; ++lane) {
